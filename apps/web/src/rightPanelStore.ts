@@ -4,6 +4,7 @@ import {
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, RunId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
+import { isHostPath, isWindowsAbsolutePath, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { msg } from "gt-react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -228,6 +229,13 @@ interface RightPanelStoreState {
     tabMode?: FileTabMode,
   ) => void;
   keepFile: (ref: ScopedThreadRef, relativePath: string) => void;
+  /** Apply an absolute move or deletion in this panel's workspace. */
+  applyFileMutation: (
+    ref: ScopedThreadRef,
+    workspace: string,
+    source: string,
+    destination: string | null,
+  ) => void;
   /** Moves in place; "" opens the root explorer. folderTrail keeps the return path; keepSource opens beside the source. */
   navigateFolder: (
     ref: ScopedThreadRef,
@@ -383,6 +391,90 @@ function normalizeWorkspaceFilePath(requestedPath: string): string {
   return /^[A-Za-z]:\/+$/.test(requestedPath)
     ? requestedPath
     : requestedPath.replace(/\/+$/, "") || requestedPath;
+}
+
+function afterFileMutation(
+  current: ThreadRightPanelState,
+  workspace: string,
+  source: string,
+  destination: string | null,
+): ThreadRightPanelState {
+  const from = workspaceRelativeFilePath(source, workspace);
+  // A parent project can remove this entire workspace. There is no explorer
+  // to fall back to in that case, but unrelated tabs must stay open.
+  if (from === "." || (from === null && workspaceRelativeFilePath(workspace, source) !== null)) {
+    const surfaces = current.surfaces.filter(
+      (surface) =>
+        surface.kind !== "files" &&
+        (surface.kind !== "file" || surface.attachment || isHostPath(surface.relativePath)),
+    );
+    if (surfaces.length === current.surfaces.length) return current;
+    const activeSurfaceId = surfaces.some((surface) => surface.id === current.activeSurfaceId)
+      ? current.activeSurfaceId
+      : (surfaces[0]?.id ?? null);
+    return { ...current, surfaces, activeSurfaceId, isOpen: current.isOpen && surfaces.length > 0 };
+  }
+  if (!from) return current;
+  const to = destination && workspaceRelativeFilePath(destination, workspace);
+  const windows = isWindowsAbsolutePath(workspace);
+  const key = (path: string) => (windows ? path.replaceAll("\\", "/").toLowerCase() : path);
+  const prefix = key(from);
+  const destinationPrefix = to && key(to);
+  const matches = (path: string, root = prefix) => {
+    const candidate = key(path);
+    return candidate === root || candidate.startsWith(root + "/");
+  };
+  const moved = (path: string) => (to && to !== "." ? to + path.slice(from.length) : null);
+  let activeSurfaceId = current.activeSurfaceId;
+  const surfaces = new Map<string, RightPanelSurface>();
+  let changed = false;
+  for (const surface of current.surfaces) {
+    const active = surface.id === current.activeSurfaceId;
+    let next = surface;
+    if (surface.kind === "files" || (surface.kind === "file" && !surface.attachment)) {
+      const { folderTrail, ...rest } = surface;
+      const trail = folderTrail && matches(folderTrail) ? moved(folderTrail) : folderTrail;
+      if (surface.kind === "file" && matches(surface.relativePath)) {
+        changed = true;
+        const relativePath = moved(surface.relativePath);
+        if (!relativePath) {
+          if (!active) continue;
+          next = singletonSurface("files");
+        } else {
+          next = {
+            ...surface,
+            id: `file:${relativePath}`,
+            relativePath,
+            ...(trail ? { folderTrail: trail } : {}),
+          };
+        }
+      } else if (trail !== folderTrail) {
+        changed = true;
+        next = trail ? { ...surface, folderTrail: trail } : rest;
+      }
+    }
+    if (active) activeSurfaceId = next.id;
+    // Case variants of a Windows destination can already be open as a preview.
+    const id =
+      windows &&
+      destinationPrefix &&
+      next.kind === "file" &&
+      !next.attachment &&
+      matches(next.relativePath, destinationPrefix)
+        ? key(next.id)
+        : next.id;
+    const existing = surfaces.get(id);
+    if (existing) {
+      const selected =
+        !active && (activeSurfaceId === existing.id || next === surface) ? existing : next;
+      if (isPreviewFileSurface(selected)) {
+        const { tabMode: _preview, ...kept } = selected;
+        next = kept;
+      } else next = selected;
+    }
+    surfaces.set(id, next);
+  }
+  return changed ? { ...current, surfaces: [...surfaces.values()], activeSurfaceId } : current;
 }
 
 const fileSurface = (
@@ -1331,6 +1423,13 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             ),
           }));
         }),
+      applyFileMutation: (ref, workspace, source, destination) => {
+        const state = get();
+        const next = automaticUpdate(state, scopedThreadKey(rightPanelHostRef(ref)), (current) =>
+          afterFileMutation(current, workspace, source, destination),
+        );
+        if (next.byThreadKey !== state.byThreadKey) set(next);
+      },
       navigateFolder: (ref, surfaceId, relativePath, folderTrail, keepSource = false) =>
         set((state) =>
           userAction(state, scopedThreadKey(ref), (current) => {

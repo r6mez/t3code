@@ -10,6 +10,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
+import { renameExclusive } from "./renameExclusive.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -239,7 +240,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
         }),
     );
 
-    it.effect("does not read server state files", () =>
+    it.effect("protects server state files and their directory", () =>
       Effect.gen(function* () {
         const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
         const config = yield* ServerConfig.ServerConfig;
@@ -263,6 +264,18 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           ],
         });
         expect(metadata.entries).toEqual([null, null, { kind: "directory" }]);
+        const source = {
+          cwd: path.dirname(config.stateDir),
+          relativePath: path.basename(config.stateDir),
+        };
+        for (const action of [
+          workspaceFileSystem.moveEntry({ ...source, destinationPath: "moved" }),
+          workspaceFileSystem.deleteEntry({ ...source, kind: "directory" }),
+        ]) {
+          expect(yield* action.pipe(Effect.flip)).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+        }
       }),
     );
 
@@ -505,6 +518,10 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           expect(error).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
         }
 
+        const deletion = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: "../escape.md", kind: "file" })
+          .pipe(Effect.flip);
+        expect(deletion).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
         const escapedPath = path.resolve(cwd, "..", "escape.md");
         const escapedStat = yield* fileSystem
           .stat(escapedPath)
@@ -551,7 +568,24 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           );
           expect(danglingError).toMatchObject({ operation: "realpath-target" });
 
-          expect((yield* fileSystem.readDirectory(outsideDir)).toSorted()).toEqual(["existing.md"]);
+          const { secretsDir } = yield* ServerConfig.ServerConfig;
+          yield* writeTextFile(secretsDir, "kept.md", "protected");
+          yield* fileSystem.symlink(secretsDir, path.join(cwd, "secret-link"));
+          const renamed = "renamed-link";
+          const link = { cwd, relativePath: "secret-link" };
+          yield* workspaceFileSystem.moveEntry({ ...link, destinationPath: renamed });
+          expect(yield* fileSystem.readLink(path.join(cwd, renamed))).toBe(secretsDir);
+          yield* workspaceFileSystem.deleteEntry({ cwd, relativePath: renamed, kind: "directory" });
+          expect(yield* fileSystem.exists(path.join(cwd, renamed))).toBe(false);
+
+          const kept = path.join(secretsDir, "kept.md");
+          expect(yield* fileSystem.readFileString(kept)).toBe("protected");
+          yield* fileSystem.symlink(cwd, path.join(secretsDir, "inside-link"));
+          const blocked = yield* workspaceFileSystem
+            .deleteEntry({ cwd: secretsDir, relativePath: "inside-link", kind: "file" })
+            .pipe(Effect.flip);
+          expect(blocked).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.readLink(path.join(secretsDir, "inside-link"))).toBe(cwd);
           expect(yield* fileSystem.readFileString(path.join(outsideDir, "existing.md"))).toBe(
             "outside\n",
           );
@@ -645,6 +679,23 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           expect(error).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
         }
 
+        yield* writeTextFile(cwd, "nested/tools/.git/config");
+        yield* writeTextFile(cwd, "notes.md");
+        for (const action of [
+          workspaceFileSystem.deleteEntry({ cwd, relativePath: ".bare", kind: "directory" }),
+          workspaceFileSystem.moveEntry({ cwd, relativePath: "nested", destinationPath: "moved" }),
+          workspaceFileSystem.deleteEntry({ cwd, relativePath: "nested", kind: "directory" }),
+          workspaceFileSystem.moveEntry({
+            cwd,
+            relativePath: "notes.md",
+            destinationPath: ".git/hooks/pre-commit",
+          }),
+          workspaceFileSystem.createEntry({ cwd, relativePath: ".git/hooks", kind: "directory" }),
+        ]) {
+          expect(yield* action.pipe(Effect.flip)).toBeInstanceOf(
+            WorkspaceFileSystem.WorkspaceFilePathEscapeError,
+          );
+        }
         expect(yield* fileSystem.readFileString(path.join(cwd, ".git/config"))).toBe("[core]\n");
         expect(yield* fileSystem.exists(path.join(cwd, ".bare/config"))).toBe(false);
         expect((yield* fileSystem.readDirectory(path.join(cwd, ".bare/hooks"))).toSorted()).toEqual(
@@ -680,6 +731,65 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           yield* workspaceFileSystem.writeFile({ cwd, relativePath, contents: "ok\n" });
           expect(yield* fileSystem.readFileString(path.join(cwd, relativePath))).toBe("ok\n");
         }
+      }),
+    );
+  });
+
+  describe("entry mutations", () => {
+    it.effect("the move itself cannot replace a destination created after validation", () =>
+      Effect.gen(function* () {
+        const cwd = yield* makeTempDir;
+        const path = yield* Path.Path;
+        const fs = yield* FileSystem.FileSystem;
+        yield* writeTextFile(cwd, "source", "source");
+        yield* writeTextFile(cwd, "out", "other writer");
+        yield* Effect.promise(() =>
+          expect(
+            renameExclusive(path.join(cwd, "source"), path.join(cwd, "out")),
+          ).rejects.toMatchObject({ code: "EEXIST" }),
+        );
+        expect(yield* fs.readFileString(path.join(cwd, "source"))).toBe("source");
+        expect(yield* fs.readFileString(path.join(cwd, "out"))).toBe("other writer");
+      }),
+    );
+
+    it.effect("keeps both files when overlapping workspaces move to the same destination", () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const sub = path.join(cwd, "sub");
+        yield* writeTextFile(sub, "one", "1");
+        yield* writeTextFile(sub, "two", "2");
+        const results = yield* Effect.forEach(
+          [
+            { cwd, relativePath: "sub/one", destinationPath: "sub/out" },
+            { cwd: sub, relativePath: "two", destinationPath: "out" },
+          ],
+          (input) => service.moveEntry(input).pipe(Effect.result),
+          { concurrency: "unbounded" },
+        );
+        expect(results.map((result) => result._tag).sort()).toEqual(["Failure", "Success"]);
+        yield* service.moveEntry({ cwd: sub, relativePath: "out", destinationPath: "Out" });
+        const names = yield* fs.readDirectory(sub);
+        expect(names).toContain("Out");
+        expect(names).toHaveLength(2);
+      }),
+    );
+
+    it.effect("keeps file contents on create conflicts and stale delete requests", () =>
+      Effect.gen(function* () {
+        const service = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const file = { cwd, relativePath: "src/kept.ts" };
+        yield* writeTextFile(cwd, file.relativePath, "kept");
+        yield* service.createEntry({ ...file, kind: "file" }).pipe(Effect.flip);
+        yield* service.deleteEntry({ cwd, relativePath: "src", kind: "file" }).pipe(Effect.flip);
+        yield* service.deleteEntry({ ...file, kind: "directory" }).pipe(Effect.flip);
+        expect(yield* fs.readFileString(path.join(cwd, file.relativePath))).toBe("kept");
       }),
     );
   });

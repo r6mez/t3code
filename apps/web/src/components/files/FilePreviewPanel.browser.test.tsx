@@ -187,6 +187,7 @@ vi.mock(import("./projectFilesQueryState"), async (original) => ({
 
 import { __resetClientSettingsPersistenceForTests } from "~/hooks/useSettings";
 import FilePreviewPanel from "./FilePreviewPanel";
+import { reserveFileMutation } from "./fileSaveSessions";
 
 const environmentId = EnvironmentId.make("markdown-preview-test");
 const threadRef = { environmentId, threadId: ThreadId.make("thread") };
@@ -681,11 +682,20 @@ describe("rendered Markdown task saves", () => {
     expect(state.writeFile).not.toHaveBeenCalled();
   });
 
-  it("still toggles and saves tasks from a complete read", async () => {
+  it("blocks task edits during a folder move and resumes saving after release", async () => {
     using _settings = setup();
-    await using screen = await render(markdownPreview(false));
-    // The virtualized list mounts its pieces after measuring the viewport.
-    await expect.element(screen.getByRole("checkbox")).toBeInTheDocument();
+    await using screen = await render(markdownPreview(false, undefined, "src/tasks.md"));
+    const tasks = screen.getByRole("checkbox");
+    await expect.element(tasks).toBeEnabled();
+    const release = reserveFileMutation([
+      { environmentId, cwd: "/", relativePath: "workspace/src" },
+    ]);
+    try {
+      await expect.element(tasks).toBeDisabled();
+    } finally {
+      await act(async () => release?.());
+    }
+    await expect.element(tasks).toBeEnabled();
     using _timers = fakeTimers();
     const checkbox = screen.container.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     expect(checkbox).not.toBeNull();
@@ -696,7 +706,7 @@ describe("rendered Markdown task saves", () => {
       environmentId,
       input: {
         cwd: "/workspace",
-        relativePath: "tasks.md",
+        relativePath: "src/tasks.md",
         contents: "- [x] Keep the rest of this file\n",
       },
     });

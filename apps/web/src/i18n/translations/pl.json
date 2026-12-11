@@ -10317,6 +10317,9 @@
   "392f151cfaf9c7cc": "Enter zapisuje komentarz do cytatu; Command/Ctrl+Enter zapisuje i wysyła; Shift+Enter tworzy nową linię.",
   "719979312f837062": "Dodaj opcjonalny komentarz...",
   "5faaba2f94d48413": "Skróć komentarz",
+  "49e356fb6a8bc6f1": ["Zapisz w polu wiadomości (", ["shortcut"], ")"],
+  "b667ece21d884a48": ["Zapisz i wyślij (", ["shortcut"], ")"],
+  "5b77aa0071e5b735": "Wyślij",
   "3c8a9de1773bb67a": "Odrzucić komentarz?",
   "abac141768d80661": "Edytuj dalej",
   "55ea4384a5bea291": "Zapisz",
@@ -17278,7 +17281,12 @@
     [
       "count",
       "plural",
-      { "few": "sekundy", "many": "sekund", "one": "sekunda", "other": "sekundy" }
+      {
+        "few": "sekundy",
+        "many": "sekund",
+        "one": "sekunda",
+        "other": "sekundy"
+      }
     ]
   ],
   "ec045fc4902f8611": "Interwał sprawdzania stanu dostawcy",
@@ -18797,6 +18805,7 @@
   "ea0324bb5ddefc34": "Czat: Nowy lokalny",
   "a12ba346e38de964": "Czat: Nowy bez projektu",
   "9885c51393e9dc11": "Czat: Znajdź",
+  "5e8bbccb58ddd7fe": "Czat: Zacytuj zaznaczenie",
   "8d71d280ab32e12a": "Edytor: Otwórz ulubiony",
   "7966c09e415a4f70": "Selektor modeli: Przełącz",
   "3f1877579ffd92cf": "Selektor modeli: Poprzedni dostawca",
@@ -24996,5 +25005,23 @@
     ]
   ],
   "41c31c6ea26aba37": "Organizuj",
-  "cdba86ce40c29852": "Przekaż"
+  "cdba86ce40c29852": "Przekaż",
+  "5216fc94fd008e45": "Nowy plik…",
+  "cb436f3a8331e433": "Nowy folder…",
+  "dda0b75fc5854fda": "Usuń",
+  "d4f9d17f4d9fa33a": "Nie udało się przenieść plików",
+  "b69a0d4350d07a17": ["Plik lub folder o nazwie „", ["name"], "” już tu istnieje."],
+  "066af1c79de2a919": ["Nie udało się zmienić nazwy „", ["name"], "”"],
+  "2ed79391c52122e4": "Nie udało się utworzyć folderu",
+  "85cebad640522e76": "Nie udało się utworzyć pliku",
+  "28fd13c048c5b965": "Nie udało się zmienić nazwy",
+  "1986196d66760da4": ["Nie udało się przenieść „", ["name"], "”"],
+  "bbe0206d49272e4b": ["Usunąć „", ["name"], "”?"],
+  "207a8be338b02949": "Folder i cała jego zawartość zostaną trwale usunięte.",
+  "f547bb485371d087": "Plik zostanie trwale usunięty.",
+  "8d193ab77db44a49": ["Usunąć zaznaczone elementy (", ["count"], ")?"],
+  "b2caf61f81f00086": "Zostaną trwale usunięte wraz z całą zawartością.",
+  "da42a085b05e53db": ["Nie udało się usunąć „", ["name"], "”"],
+  "8e999a3e77c6d9cc": "Nowy plik",
+  "b746ff89419e03ef": "Nowy folder"
 }

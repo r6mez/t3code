@@ -18,6 +18,7 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { projectEnvironment } from "~/state/projects";
 import { useProjectPathSearch } from "~/state/queries";
+import { fileMutationKey } from "./filePath";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 
 const EMPTY_PROJECT_FILE_PATH = "";
@@ -36,10 +37,28 @@ export function optimisticFileAtom(
 }
 
 // Dirty contents must survive a closed preview, including failed or unauthorized saves.
-const unsavedFileMounts = new Map<ReturnType<typeof optimisticFileAtom>, () => void>();
+const unsavedFileMounts = new Map<
+  ReturnType<typeof optimisticFileAtom>,
+  {
+    mutationKey: string;
+    unmount: () => void;
+  }
+>();
+
+export function hasUnsavedProjectFiles(
+  environmentId: EnvironmentId,
+  cwd: string,
+  path: string,
+): boolean {
+  const key = fileMutationKey({ environmentId, cwd, relativePath: path });
+  for (const { mutationKey } of unsavedFileMounts.values()) {
+    if (mutationKey === key || mutationKey.startsWith(key + "/")) return true;
+  }
+  return false;
+}
 
 function releaseUnsavedFile(atom: ReturnType<typeof optimisticFileAtom>): void {
-  const unmount = unsavedFileMounts.get(atom);
+  const unmount = unsavedFileMounts.get(atom)?.unmount;
   unsavedFileMounts.delete(atom);
   unmount?.();
 }
@@ -91,7 +110,10 @@ export function setProjectFileQueryData(
 ): void {
   const atom = optimisticFileAtom(environmentId, cwd, relativePath);
   if (!unsavedFileMounts.has(atom)) {
-    unsavedFileMounts.set(atom, appAtomRegistry.mount(atom));
+    unsavedFileMounts.set(atom, {
+      mutationKey: fileMutationKey({ environmentId, cwd, relativePath }),
+      unmount: appAtomRegistry.mount(atom),
+    });
   }
   appAtomRegistry.set(atom, {
     saved: false,

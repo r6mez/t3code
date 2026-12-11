@@ -7,7 +7,11 @@ import {
   type ThreadId,
   WS_METHODS,
 } from "@t3tools/contracts";
-import { normalizeFileMetadataPath, resolveWorkspaceFilePath } from "@t3tools/shared/path";
+import {
+  isWindowsAbsolutePath,
+  normalizeFileMetadataPath,
+  resolveWorkspaceFilePath,
+} from "@t3tools/shared/path";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -226,7 +230,22 @@ export function createFileMetadataAtoms<R, E>(
     }: {
       environmentId: EnvironmentId;
       input: FileMetadataInput;
-    }) => revision(environmentId, input.path),
+    }) =>
+      Atom.make((get) => {
+        // A mounted query may outlive its cached value. Follow the revisions of
+        // its path components so a folder mutation still refreshes that query.
+        const path = input.path;
+        const separator = isWindowsAbsolutePath(path) ? "\\" : "/";
+        let version = get(revision(environmentId, path));
+        for (
+          let end = path.lastIndexOf(separator);
+          end > 0;
+          end = path.lastIndexOf(separator, end - 1)
+        ) {
+          version += get(revision(environmentId, path.slice(0, end)));
+        }
+        return version;
+      }),
   });
   const refreshMissing = Atom.family((query: ReturnType<typeof metadataFamily>) => {
     const retry = query.pipe(Atom.withRefresh(METADATA_STALE_TIME_MS), Atom.setIdleTTL(0));
@@ -283,16 +302,28 @@ export function createFileMetadataAtoms<R, E>(
     }
   });
 
-  const invalidate = Effect.fnUntraced(function* (path: string) {
+  const invalidate = Effect.fnUntraced(function* (path: string, options?: { descendants: true }) {
     const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
     const session = yield* SubscriptionRef.get(supervisor.session);
-    if (session._tag === "Some") {
-      invalidationVersions.set(session.value, (invalidationVersions.get(session.value) ?? 0) + 1);
-      const key = normalizeFileMetadataPath(path);
-      for (const token of inFlight.get(session.value)?.get(key) ?? []) token.valid = false;
-      cache.get(session.value)?.delete(key);
-      for (const thread of retainedThreads.values())
-        thread.sessions.get(session.value)?.delete(normalizeFileMetadataPath(path));
+    const key = normalizeFileMetadataPath(path);
+    const affected = new Set([key]);
+    if (session._tag === "None") return;
+    const current = session.value;
+    invalidationVersions.set(current, (invalidationVersions.get(current) ?? 0) + 1);
+    const requests = inFlight.get(current);
+    const cached = cache.get(current);
+    const retained = [...retainedThreads.values()].map((thread) => thread.sessions.get(current));
+    if (options?.descendants) {
+      const prefix = key + (isWindowsAbsolutePath(key) ? "\\" : "/");
+      for (const entries of [cached, requests, ...retained]) {
+        if (!entries) continue;
+        for (const path of entries.keys()) if (path.startsWith(prefix)) affected.add(path);
+      }
+    }
+    for (const path of affected) {
+      for (const token of requests?.get(path) ?? []) token.valid = false;
+      cached?.delete(path);
+      for (const entries of retained) entries?.delete(path);
     }
   });
 

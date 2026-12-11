@@ -8,6 +8,11 @@ import type {
   FilesystemGetMetadataResult,
   ProjectReadFileInput,
   ProjectReadFileResult,
+  ProjectCreateEntryInput,
+  ProjectDeleteEntryInput,
+  ProjectEntryMutationResult,
+  ProjectMoveEntryInput,
+  ProjectMoveEntryResult,
   ProjectWriteFileInput,
   ProjectWriteFileResult,
 } from "@t3tools/contracts";
@@ -27,6 +32,8 @@ import * as Semaphore from "effect/Semaphore";
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
+import { renameExclusive } from "./renameExclusive.ts";
+import { withFileMutationLease } from "./workspaceLease.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import { fileHeaderMimeType } from "./fileHeaderMimeType.ts";
 import { toHostDrivePath } from "./hostDrivePath.ts";
@@ -70,6 +77,8 @@ export class WorkspaceFileSystemOperationError extends Schema.TaggedError<Worksp
       "close",
       "make-directory",
       "write-file",
+      "rename",
+      "remove",
     ]),
     cause: Schema.Defect(),
   },
@@ -119,11 +128,25 @@ export class WorkspaceBinaryFileError extends Schema.TaggedError<WorkspaceBinary
   }
 }
 
+export class WorkspaceEntryExistsError extends Schema.TaggedError<WorkspaceEntryExistsError>()(
+  "WorkspaceEntryExistsError",
+  {
+    workspaceRoot: Schema.String,
+    relativePath: Schema.String,
+    resolvedPath: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `'${this.relativePath}' already exists in '${this.workspaceRoot}'.`;
+  }
+}
+
 export const WorkspaceFileSystemError = Schema.Union([
   WorkspaceFileSystemOperationError,
   WorkspaceFilePathEscapeError,
   WorkspacePathNotFileError,
   WorkspaceBinaryFileError,
+  WorkspaceEntryExistsError,
 ]);
 export type WorkspaceFileSystemError = typeof WorkspaceFileSystemError.Type;
 
@@ -149,8 +172,25 @@ export class WorkspaceFileSystem extends Context.Service<
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
     >;
+    /** Creates an empty file or folder; fails when the path already exists. */
+    readonly createEntry: (
+      input: ProjectCreateEntryInput,
+    ) => Effect.Effect<ProjectEntryMutationResult, WorkspaceEntryMutationError>;
+    /** Renames or moves an entry within the workspace without replacing an existing one. */
+    readonly moveEntry: (
+      input: ProjectMoveEntryInput,
+    ) => Effect.Effect<ProjectMoveEntryResult, WorkspaceEntryMutationError>;
+    /** Deletes a file, or a folder and its contents. A link is removed, never its target. */
+    readonly deleteEntry: (
+      input: ProjectDeleteEntryInput,
+    ) => Effect.Effect<ProjectEntryMutationResult, WorkspaceEntryMutationError>;
   }
 >()("t3/workspace/WorkspaceFileSystem") {}
+
+type WorkspaceEntryMutationError =
+  | WorkspaceFileSystemError
+  | WorkspacePaths.WorkspacePathOutsideRootError
+  | KnownWorkspaces.UnknownWorkspaceError;
 
 const UTF8_BOM = "\uFEFF";
 
@@ -260,23 +300,47 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  // Reject Git folders, including renamed bare repos whose config/hooks can execute; paths must be normalized.
+  // Let the filesystem decide whether names such as "head" resolve as "HEAD".
+  const gitMarkers = async (folder: string) => {
+    const [head, commondir, objects, refs, dotGit] = await Promise.all(
+      ["HEAD", "commondir", "objects", "refs", ".git"].map((name) =>
+        NodeFSP.lstat(path.join(folder, name)).catch((error: NodeJS.ErrnoException) => {
+          // Any other failure leaves the folder unknown, so the write is refused.
+          if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+          throw error;
+        }),
+      ),
+    );
+    return {
+      repository: Boolean(head && (commondir || (objects && refs))),
+      worktree: dotGit?.isFile(),
+    };
+  };
+
+  // Only inspect candidate directories. Directory entries keep the walk off symlinks.
+  const containsRepository = async (root: string) => {
+    const pending = [root];
+    while (pending.length > 0) {
+      const folder = pending.pop()!;
+      const entries = await NodeFSP.readdir(folder, { withFileTypes: true });
+      let possibleHead = false;
+      for (const entry of entries) {
+        if (isGitMetadataName(entry.name)) return true;
+        if (entry.name.toUpperCase() === "HEAD") possibleHead = true;
+        if (entry.isDirectory()) pending.push(path.join(folder, entry.name));
+      }
+      if (possibleHead && (await gitMarkers(folder)).repository) return true;
+    }
+    return false;
+  };
+
   // Stop at linked worktrees' .git files since worktrees can sit inside bare repos.
   const isInGitFolder = async (absolutePath: string) => {
     if (absolutePath.split(path.sep).some(isGitMetadataName)) return true;
     for (let folder = path.dirname(absolutePath); ; folder = path.dirname(folder)) {
-      const [head, commondir, objects, refs, dotGit] = await Promise.all(
-        ["HEAD", "commondir", "objects", "refs", ".git"].map((name) =>
-          NodeFSP.lstat(path.join(folder, name)).catch((error: NodeJS.ErrnoException) => {
-            // Any other failure leaves the folder unknown, so the write is refused.
-            if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
-            throw error;
-          }),
-        ),
-      );
-      // Git recognizes HEAD with commondir or objects/refs as a repository.
-      if (head && (commondir || (objects && refs))) return true;
-      if (dotGit?.isFile() || path.dirname(folder) === folder) return false;
+      const { repository, worktree } = await gitMarkers(folder);
+      if (repository) return true;
+      if (worktree || path.dirname(folder) === folder) return false;
     }
   };
 
@@ -557,8 +621,10 @@ export const make = Effect.gen(function* () {
   });
 
   // Resolve existing ancestors and reject dangling links so creation cannot follow symlinks outside root.
+  // `keepLeafLink` resolves only the parent, so a rename or delete acts on a link itself.
   const resolveWriteTarget = Effect.fn("WorkspaceFileSystem.resolveWriteTarget")(function* (
-    input: ProjectWriteFileInput,
+    input: { readonly cwd: string; readonly relativePath: string },
+    options?: { readonly keepLeafLink?: boolean; readonly mutatingSource?: boolean },
   ) {
     const target = yield* workspacePaths.resolveRelativePathWithinRoot({
       workspaceRoot: input.cwd,
@@ -582,7 +648,8 @@ export const make = Effect.gen(function* () {
     const segments = path.relative(input.cwd, target.absolutePath).split(path.sep);
     const realTargetPath = yield* Effect.tryPromise({
       try: async () => {
-        for (let depth = segments.length; depth > 0; depth--) {
+        const deepest = options?.keepLeafLink ? segments.length - 1 : segments.length;
+        for (let depth = deepest; depth > 0; depth--) {
           const candidate = path.join(realWorkspaceRoot, ...segments.slice(0, depth));
           try {
             return path.join(await NodeFSP.realpath(candidate), ...segments.slice(depth));
@@ -609,9 +676,27 @@ export const make = Effect.gen(function* () {
     });
     // The path as named is checked too: a `.git/config` symlink resolves away the `.git`.
     const namedTargetPath = path.join(realWorkspaceRoot, ...segments);
+    // A move or recursive delete also affects resources inside the source folder.
+    // lstat leaves a final symlink alone, even when it points at a repository.
+    const sourceStat =
+      isInsideRealRoot(realWorkspaceRoot, realTargetPath) && options?.mutatingSource === true
+        ? yield* Effect.tryPromise({
+            try: () => NodeFSP.lstat(realTargetPath),
+            catch: operationError(input, realTargetPath, "stat"),
+          })
+        : undefined;
+    const sourceKind = sourceStat?.isSymbolicLink()
+      ? "symlink"
+      : sourceStat?.isDirectory()
+        ? "directory"
+        : undefined;
     const inGitFolder = Effect.fn("WorkspaceFileSystem.inGitFolder")((checkedPath: string) =>
       Effect.tryPromise({
-        try: () => isInGitFolder(checkedPath),
+        try: async () =>
+          (await isInGitFolder(checkedPath)) ||
+          (checkedPath === realTargetPath &&
+            sourceKind === "directory" &&
+            (await containsRepository(checkedPath))),
         catch: (cause) =>
           new WorkspaceFileSystemOperationError({
             workspaceRoot: input.cwd,
@@ -625,8 +710,9 @@ export const make = Effect.gen(function* () {
     );
     if (
       !isInsideRealRoot(realWorkspaceRoot, realTargetPath) ||
+      (yield* isServerInternalPath(realTargetPath, sourceKind)) ||
       (yield* inGitFolder(realTargetPath)) ||
-      (yield* inGitFolder(namedTargetPath))
+      (namedTargetPath !== realTargetPath && (yield* inGitFolder(namedTargetPath)))
     ) {
       return yield* new WorkspaceFilePathEscapeError({
         workspaceRoot: input.cwd,
@@ -635,13 +721,42 @@ export const make = Effect.gen(function* () {
         resolvedPath: realTargetPath,
       });
     }
-    return { relativePath: target.relativePath, realTargetPath };
+    return { relativePath: target.relativePath, realTargetPath, sourceStat };
   });
+
+  // Authorize before resolving aliases or reserving the workspace for a mutation.
+  const inKnownWorkspace = <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+    input: { readonly cwd: string },
+  ) =>
+    knownWorkspaces
+      .assertContains(input.cwd)
+      .pipe(
+        Effect.andThen(withFileMutationLease(fileSystem, path, path.resolve(input.cwd), effect)),
+      );
+
+  // A disconnect cannot stop native filesystem work. Hold the lease through
+  // the refresh, leaving the wait for the lease and all preflight checks cancellable.
+  const commitMutation = (
+    cwd: string,
+    operation: {
+      readonly makeParent?: Effect.Effect<void, WorkspaceFileSystemOperationError>;
+      readonly try: () => Promise<void>;
+      readonly catch: (
+        cause: unknown,
+      ) => WorkspaceFileSystemOperationError | WorkspaceEntryExistsError;
+      readonly refresh?: boolean;
+    },
+  ) =>
+    (operation.makeParent ?? Effect.void).pipe(
+      Effect.andThen(Effect.tryPromise(operation)),
+      Effect.andThen(operation.refresh === false ? Effect.void : workspaceEntries.refresh(cwd)),
+      Effect.uninterruptible,
+    );
 
   const writeFile: WorkspaceFileSystem["Service"]["writeFile"] = Effect.fn(
     "WorkspaceFileSystem.writeFile",
   )(function* (input) {
-    yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
     const replacesFile = yield* fileSystem
@@ -654,20 +769,10 @@ export const make = Effect.gen(function* () {
       (yield* Effect.promise(() => startsWithUtf8Bom(realTargetPath)));
     const contents = keepsBom ? UTF8_BOM + input.contents : input.contents;
 
-    yield* fileSystem.makeDirectory(path.dirname(realTargetPath), { recursive: true }).pipe(
-      Effect.mapError(
-        (cause) =>
-          new WorkspaceFileSystemOperationError({
-            workspaceRoot: input.cwd,
-            relativePath: input.relativePath,
-            resolvedPath: realTargetPath,
-            operationPath: path.dirname(realTargetPath),
-            operation: "make-directory",
-            cause,
-          }),
-      ),
-    );
-    yield* Effect.tryPromise({
+    yield* commitMutation(input.cwd, {
+      makeParent: makeParentDirectory(input, realTargetPath),
+      // Editor autosaves leave the indexed paths unchanged and the watcher picks up the contents.
+      refresh: !replacesFile,
       // A symlink swapped in after the check is not followed. Windows lacks O_NOFOLLOW.
       try: () =>
         NodeFSP.writeFile(realTargetPath, contents, {
@@ -677,26 +782,166 @@ export const make = Effect.gen(function* () {
             NodeFS.constants.O_TRUNC |
             (NodeFS.constants.O_NOFOLLOW ?? 0),
         }),
-      catch: (cause) =>
-        new WorkspaceFileSystemOperationError({
-          workspaceRoot: input.cwd,
-          relativePath: input.relativePath,
-          resolvedPath: realTargetPath,
-          operationPath: realTargetPath,
-          operation: "write-file",
-          cause,
-        }),
+      catch: operationError(input, realTargetPath, "write-file"),
     });
-    // Editor autosave overwrites existing files, which leaves the indexed paths unchanged, and
-    // fff's watcher applies the new contents on its own. A forced rescan re-walks the whole
-    // workspace, and the save would wait for it.
-    if (!replacesFile) {
-      yield* workspaceEntries.refresh(input.cwd);
-    }
     return { relativePath: target.relativePath };
+  }, inKnownWorkspace);
+
+  const operationError =
+    (
+      input: { readonly cwd: string; readonly relativePath: string },
+      resolvedPath: string,
+      operation: WorkspaceFileSystemOperationError["operation"],
+    ) =>
+    (cause: unknown) =>
+      new WorkspaceFileSystemOperationError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath,
+        operationPath: resolvedPath,
+        operation,
+        cause,
+      });
+
+  const exclusiveEntryError =
+    (
+      input: { readonly cwd: string; readonly relativePath: string },
+      realPath: string,
+      operation: "write-file" | "make-directory" | "rename",
+    ) =>
+    (cause: unknown) =>
+      typeof cause === "object" && cause !== null && "code" in cause && cause.code === "EEXIST"
+        ? new WorkspaceEntryExistsError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realPath,
+          })
+        : operationError(input, realPath, operation)(cause);
+
+  // A case-only rename on a case-insensitive disk finds the source itself at the destination.
+  const assertAbsent = Effect.fn("WorkspaceFileSystem.assertAbsent")(function* (
+    input: { readonly cwd: string; readonly relativePath: string },
+    realPath: string,
+    source?: { path: string; stat: NodeFS.Stats },
+  ) {
+    const existing = yield* Effect.tryPromise({
+      try: () =>
+        NodeFSP.lstat(realPath).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT") return null;
+          throw error;
+        }),
+      catch: operationError(input, realPath, "stat"),
+    });
+    if (existing === null) return;
+    if (
+      source &&
+      existing.ino === source.stat.ino &&
+      existing.dev === source.stat.dev &&
+      source.path.toLowerCase() === realPath.toLowerCase() &&
+      (source.stat.isDirectory() || source.stat.nlink === 1)
+    )
+      return;
+    return yield* new WorkspaceEntryExistsError({
+      workspaceRoot: input.cwd,
+      relativePath: input.relativePath,
+      resolvedPath: realPath,
+    });
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const makeParentDirectory = (
+    input: { readonly cwd: string; readonly relativePath: string },
+    realPath: string,
+  ) =>
+    fileSystem
+      .makeDirectory(path.dirname(realPath), { recursive: true })
+      .pipe(Effect.mapError(operationError(input, path.dirname(realPath), "make-directory")));
+
+  const createEntry: WorkspaceFileSystem["Service"]["createEntry"] = Effect.fn(
+    "WorkspaceFileSystem.createEntry",
+  )(function* (input) {
+    const target = yield* resolveWriteTarget(input, { keepLeafLink: true });
+    yield* assertAbsent(input, target.realTargetPath);
+    yield* commitMutation(input.cwd, {
+      makeParent: makeParentDirectory(input, target.realTargetPath),
+      // O_EXCL and a non-recursive mkdir refuse an entry created since the check.
+      try: () =>
+        input.kind === "directory"
+          ? NodeFSP.mkdir(target.realTargetPath)
+          : NodeFSP.writeFile(target.realTargetPath, "", {
+              flag:
+                NodeFS.constants.O_WRONLY |
+                NodeFS.constants.O_CREAT |
+                NodeFS.constants.O_EXCL |
+                (NodeFS.constants.O_NOFOLLOW ?? 0),
+            }),
+      catch: exclusiveEntryError(
+        input,
+        target.realTargetPath,
+        input.kind === "directory" ? "make-directory" : "write-file",
+      ),
+    });
+    return { relativePath: target.relativePath };
+  }, inKnownWorkspace);
+
+  const moveEntry: WorkspaceFileSystem["Service"]["moveEntry"] = Effect.fn(
+    "WorkspaceFileSystem.moveEntry",
+  )(function* (input) {
+    const source = yield* resolveWriteTarget(input, { keepLeafLink: true, mutatingSource: true });
+    const destinationInput = { cwd: input.cwd, relativePath: input.destinationPath };
+    const destination = yield* resolveWriteTarget(destinationInput, { keepLeafLink: true });
+    const sourceStat = source.sourceStat!;
+    if (
+      sourceStat.isDirectory() &&
+      destination.realTargetPath.startsWith(source.realTargetPath + path.sep)
+    ) {
+      return yield* operationError(
+        input,
+        source.realTargetPath,
+        "rename",
+      )(new Error("Cannot move a folder into itself."));
+    }
+    yield* assertAbsent(destinationInput, destination.realTargetPath, {
+      path: source.realTargetPath,
+      stat: sourceStat,
+    });
+    yield* commitMutation(input.cwd, {
+      makeParent: makeParentDirectory(destinationInput, destination.realTargetPath),
+      try: () => renameExclusive(source.realTargetPath, destination.realTargetPath),
+      catch: exclusiveEntryError(destinationInput, destination.realTargetPath, "rename"),
+    });
+    return { relativePath: destination.relativePath, sourcePath: source.relativePath };
+  }, inKnownWorkspace);
+
+  const deleteEntry: WorkspaceFileSystem["Service"]["deleteEntry"] = Effect.fn(
+    "WorkspaceFileSystem.deleteEntry",
+  )(function* (input) {
+    const target = yield* resolveWriteTarget(input, { keepLeafLink: true, mutatingSource: true });
+    const stat = target.sourceStat!;
+    if (!stat.isSymbolicLink() && stat.isDirectory() !== (input.kind === "directory")) {
+      return yield* operationError(
+        input,
+        target.realTargetPath,
+        "remove",
+      )(new Error("The entry type changed since deletion was requested."));
+    }
+    yield* commitMutation(input.cwd, {
+      try: () =>
+        stat.isDirectory()
+          ? NodeFSP.rm(target.realTargetPath, { recursive: true, force: true })
+          : NodeFSP.unlink(target.realTargetPath),
+      catch: operationError(input, target.realTargetPath, "remove"),
+    });
+    return { relativePath: target.relativePath };
+  }, inKnownWorkspace);
+
+  return WorkspaceFileSystem.of({
+    getMetadata,
+    readFile,
+    writeFile,
+    createEntry,
+    moveEntry,
+    deleteEntry,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

@@ -7,7 +7,7 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import { msg } from "gt-react";
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { toastManager } from "~/components/ui/toast";
 import { m } from "~/i18n/messages";
@@ -16,10 +16,12 @@ import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { projectEnvironment } from "~/state/projects";
 import { environmentSession, readEnvironmentScope, sessionHasScope } from "~/state/session";
 
+import { fileMutationKey } from "./filePath";
 import { FileSaveCoordinator } from "./fileSaveCoordinator";
 import {
   confirmProjectFileQueryData,
   getUnsavedProjectFileQueryData,
+  hasUnsavedProjectFiles,
 } from "./projectFilesQueryState";
 
 export interface FileSaveTarget {
@@ -53,6 +55,7 @@ export interface FileSaveSessionDeps {
 }
 
 interface FileSaveSession {
+  readonly mutationKey: string;
   readonly coordinator: FileSaveCoordinator;
   /** Lease count per listener; surfaces may share one listener. */
   readonly listeners: Map<FilePendingListener, number>;
@@ -119,6 +122,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     });
     const unsubscribeWritable = deps.subscribeWritable(target, () => recover(target, coordinator));
     const session: FileSaveSession = {
+      mutationKey: fileMutationKey(target),
       coordinator,
       listeners,
       unsubscribeWritable,
@@ -157,6 +161,18 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   };
 
   return {
+    hasPending(target: FileSaveTarget): boolean {
+      const key = fileMutationKey(target);
+      for (const session of sessions.values()) {
+        const path = session.mutationKey;
+        if (
+          (path === key || path.startsWith(key + "/")) &&
+          session.coordinator.unconfirmedContents !== null
+        )
+          return true;
+      }
+      return false;
+    },
     /** Holds the file's session open until the returned release runs. */
     acquire,
     /** Edits for a file nobody holds open are dropped, so retired editors stay inert. */
@@ -167,6 +183,8 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   };
 }
 
+// A session confirms the exact query that supplied its draft, even when
+// another workspace has an editor for the same path on disk.
 function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): string {
   return `${environmentId}\u0000${cwd}\u0000${relativePath}`;
 }
@@ -223,4 +241,58 @@ export function useFileSaveSession(
 
 export function changeFileSaveSession(target: FileSaveTarget, contents: string): void {
   fileSaveSessions.change(target, contents);
+}
+
+// Hold both ends of a move until the panel store has updated. A new editor opened
+// during the RPC must be read-only too, even if it had no session at the start.
+const reservedPaths = new Set<string>();
+const listeners = new Set<() => void>();
+const subscribeReservations = (listener: () => void) => {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+};
+
+function intersectsReservation(key: string, includeChildren: boolean) {
+  for (const path of reservedPaths) {
+    if (
+      key === path ||
+      key.startsWith(path + "/") ||
+      (includeChildren && path.startsWith(key + "/"))
+    )
+      return true;
+  }
+  return false;
+}
+
+export function useFileMutationPending(
+  environmentId: EnvironmentId,
+  cwd: string,
+  relativePath: string | null,
+) {
+  return useSyncExternalStore(
+    subscribeReservations,
+    () =>
+      relativePath !== null &&
+      intersectsReservation(fileMutationKey({ environmentId, cwd, relativePath }), false),
+  );
+}
+
+export function reserveFileMutation(targets: readonly FileSaveTarget[]): (() => void) | null {
+  for (const target of targets) {
+    if (
+      fileSaveSessions.hasPending(target) ||
+      hasUnsavedProjectFiles(target.environmentId, target.cwd, target.relativePath) ||
+      intersectsReservation(fileMutationKey(target), true)
+    )
+      return null;
+  }
+  const keys = targets.map(fileMutationKey);
+  for (const key of keys) reservedPaths.add(key);
+  for (const listener of listeners) listener();
+  return () => {
+    for (const key of keys) reservedPaths.delete(key);
+    for (const listener of listeners) listener();
+  };
 }
